@@ -1,0 +1,4 @@
+[submodule "command_line_scoring"]
+	path = command_line_scoring
+	url = https://gitlab.ethz.ch/adevos/command_line_scoring.git
+	branch = openai-compatible-endpoints

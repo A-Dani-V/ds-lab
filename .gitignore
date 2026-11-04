@@ -3,6 +3,11 @@ __pycache__/
 *.py[codz]
 *$py.class
 
+.DS_store
+# The only two local-only folders: data, and the work area (one-off scripts, notes, code tours)
+Data/
+.work/
+
 # C extensions
 *.so
 
@@ -218,3 +223,4 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
