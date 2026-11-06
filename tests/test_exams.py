@@ -58,18 +58,23 @@ def test_take_per_question_asks_each_question_and_joins_the_answers(tmp_path):
     assert record["answer"] == "1\nm/s\n\n2\nQuartz" and record["finished"] and record["harness"]["per_question"]
 
 
-def test_take_per_question_redoes_only_the_unanswered_questions(tmp_path):
+def test_take_per_question_keeps_failed_questions_and_asks_only_unasked_ones(tmp_path):
     exam_dir = two_question_exam(tmp_path)
-    exams.take_per_question(Agent(FakeLLM([reply("1\nm/s"), reply("")]), max_steps=2), "Org/Toy-Model",
+    exams.take_per_question(Agent(FakeLLM([reply(""), reply("2\nQuartz")]), max_steps=2), "Org/Toy-Model",
                             exam_dir, "per-question", overwrite=False)
     record_path = exam_dir / "answers" / "per-question" / "Org_Toy-Model.json"
-    assert not json.loads(record_path.read_text())["finished"]  # question 2 has no answer yet
+    record = json.loads(record_path.read_text())
+    assert not record["finished"] and record["answer"] == "2\nQuartz"  # question 1 failed, and is saved as such
 
+    student = FakeLLM([])
+    exams.take_per_question(Agent(student, max_steps=2), "Org/Toy-Model", exam_dir, "per-question", overwrite=False)
+    assert not student.requests  # a failed question is a result, not asked again
+
+    record["questions"] = record["questions"][:1]  # as if the run was stopped during question 2
+    record_path.write_text(json.dumps(record))
     student = FakeLLM([reply("2\nQuartz")])
     exams.take_per_question(Agent(student, max_steps=2), "Org/Toy-Model", exam_dir, "per-question", overwrite=False)
-    assert len(student.requests) == 1  # only question 2 was asked again
-    record = json.loads(record_path.read_text())
-    assert record["answer"] == "1\nm/s\n\n2\nQuartz" and record["finished"]
+    assert len(student.requests) == 1 and 'only question 2' in student.requests[0]["messages"][-1]["content"]
 
 
 def test_take_uses_and_records_the_chosen_prompt(tmp_path):
@@ -119,3 +124,11 @@ def test_grade_accepts_a_mistyped_criterion_name(tmp_path):
 
     grade = json.loads((exam_dir / "grades" / exams.grades_folder("Org/Grader") / "baseline" / "Exam001.json").read_text())
     assert grade["grades"][0]["rubric_name"] == "Speed unit"  # copied from the manifest
+
+
+def test_grade_skips_a_record_without_any_answer(tmp_path, capsys):
+    exam_dir = graded_exam(tmp_path)
+    (exam_dir / "answers" / "baseline" / "Exam002.json").write_text(json.dumps({"answer": ""}))
+    grader = fake_grader(GRADE_JSON)
+    exams.grade(grader, exam_dir, overwrite=False)
+    assert len(grader.requests) == 1 and "baseline/Exam002: no answer, skipping" in capsys.readouterr().out

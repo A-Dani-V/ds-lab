@@ -5,8 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from harness.prompts import EXAM_SYSTEM_PROMPT
+from harness.prompts import EXAM_SYSTEM_PROMPT, TIME_UP_PROMPT
 from harness.tools.base import ToolRegistry
+
+#: Request options for the forced final answer after a time limit: thinking off (Kimi and GLM chat templates).
+NO_THINKING: dict[str, Any] = {"extra_body": {"chat_template_kwargs": {"thinking": False}}}
 
 
 class ChatModel(Protocol):
@@ -27,6 +30,8 @@ class AgentResult:
         finish_reason: Why the model's last reply ended (``"stop"`` when it finished, ``"length"`` when cut off;
             ``None`` if the stream ended without saying).
         finished: ``True`` only if the model ended its answer itself (``finish_reason == "stop"``) within ``max_steps``.
+        forced_answer: ``True`` if the reply ran out of time (``finish_reason == "time_limit"``) and the answer comes
+            from the follow-up request that asked for the final answer (see :data:`harness.prompts.TIME_UP_PROMPT`).
     """
 
     answer: str
@@ -34,6 +39,7 @@ class AgentResult:
     steps: int = 0
     finish_reason: str | None = None
     finished: bool = False
+    forced_answer: bool = False
 
 
 class Agent:
@@ -79,7 +85,11 @@ class Agent:
             # Only these fields go back to the API; vLLM extras such as reasoning_content are dropped.
             messages.append(reply.model_dump(include={"role", "content", "tool_calls"}, exclude_none=True))
             if not reply.tool_calls:
-                result.answer = reply.content or ""
+                if choice.finish_reason == "time_limit":
+                    choice = self._force_answer(messages, reply)
+                    result.steps += 1
+                    result.forced_answer = True
+                result.answer = choice.message.content or ""
                 result.finish_reason = choice.finish_reason
                 result.finished = choice.finish_reason == "stop"
                 return result
@@ -91,3 +101,12 @@ class Agent:
                 messages.append({"role": "tool", "tool_call_id": call.id, "content": output})
 
         return result
+
+    def _force_answer(self, messages: list[dict[str, Any]], reply: Any) -> Any:
+        """Ask once more for the final answer, with thinking off, after ``reply`` ran out of time."""
+        reasoning = (reply.model_extra or {}).get("reasoning") or ""
+        so_far = "\n\n".join(part for part in (reasoning, reply.content or "") if part.strip()) or "(nothing yet)"
+        messages.append({"role": "user", "content": TIME_UP_PROMPT.format(so_far=so_far)})
+        choice = self.llm.complete(messages, **NO_THINKING)
+        messages.append(choice.message.model_dump(include={"role", "content"}, exclude_none=True))
+        return choice

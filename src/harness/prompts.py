@@ -56,6 +56,16 @@ INSTRUCTIONS = {
                      "question": _QUESTION + _FOLLOW_PAPER + _ANSWER_RULES},
 }
 
+#: Sent when a reply runs out of time (``--reply-seconds``), with the reasoning and answer written so far; the
+#: model then answers once more with thinking switched off.
+TIME_UP_PROMPT = """\
+Your time is up. This is what you had worked out so far:
+
+{so_far}
+
+Now write your final answer, using the same part labels as before. Do not reason any further: give only the \
+answers and the key results."""
+
 #: Version of GRADING_RULES, used in the grades folder name. v1 had no extra rules. Bump it when the rules change.
 GRADING_VERSION = "v2"
 

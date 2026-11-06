@@ -75,6 +75,7 @@ def take(agent: Agent, model: str, exam_dir: Path, run: str, overwrite: bool, pr
     record = _record(agent, model, run, prompt, per_question=False) | {
         "finished": result.finished,
         "finish_reason": result.finish_reason,
+        "forced_answer": result.forced_answer,
         "steps": result.steps,
         "answer": result.answer,
         "messages": result.messages,
@@ -87,7 +88,8 @@ def take_per_question(agent: Agent, model: str, exam_dir: Path, run: str, overwr
     """Like :func:`take`, but one request per question in ``Questions/questions.json`` (with the whole paper).
 
     Answers are joined into ``answer`` and kept per question under ``questions``. The record is saved after each
-    question; a rerun only asks the questions that have no answer yet.
+    question. A rerun asks only the questions that were never asked (or lost their connection): an empty or cut-off
+    answer is a result, not something to retry.
     """
     questions = question_index(exam_dir)
     if not questions:
@@ -97,7 +99,8 @@ def take_per_question(agent: Agent, model: str, exam_dir: Path, run: str, overwr
     old = {} if overwrite or not record_path.exists() else json.loads(record_path.read_text(encoding="utf-8"))
     # Match by position: some papers restart their numbering in every section.
     done = {i: q for i, q in enumerate(old.get("questions", []))
-            if q["answer"].strip() and i < len(questions) and q["label"] == questions[i]["label"]}
+            if not q.get("error", "").startswith("APIConnectionError")
+            and i < len(questions) and q["label"] == questions[i]["label"]}
     if len(done) == len(questions):
         print(f"  {model}: already answered, skipping")
         return
@@ -112,24 +115,24 @@ def take_per_question(agent: Agent, model: str, exam_dir: Path, run: str, overwr
             result = agent.run(INSTRUCTIONS[prompt]["question"].format(**question) + paper)
             results.append({"label": question["label"], "finished": result.finished,
                             "finish_reason": result.finish_reason, "steps": result.steps,
+                            "forced_answer": result.forced_answer,
                             "answer": result.answer, "messages": result.messages})
         except Exception as err:  # noqa: BLE001 -- the other questions go on
             print(f"  {model}: question {question['label']} failed: {type(err).__name__}: {err}", file=sys.stderr)
             results.append({"label": question["label"], "finished": False, "finish_reason": None, "steps": 0,
-                            "answer": "", "messages": []})
+                            "answer": "", "messages": [], "error": f"{type(err).__name__}: {err}"})
         if not results[-1]["answer"].strip():
             print(f"  {model}: question {question['label']}: no answer "
                   f"(finish_reason {results[-1]['finish_reason']})", file=sys.stderr)
-        answered = [r for r in results if r["answer"].strip()]
-        if answered:  # save as we go, so an interrupted run keeps what it has
-            unfinished = [r for r in results if not (r["finished"] and r["answer"].strip())]
-            _save(record_path, _record(agent, model, run, prompt, per_question=True) | {
-                "finished": len(results) == len(questions) and not unfinished,
-                "finish_reason": unfinished[0]["finish_reason"] if unfinished else "stop",
-                "steps": sum(r["steps"] for r in results),
-                "answer": "\n\n".join(r["answer"] for r in answered),
-                "questions": results,
-            })
+        # Save after every question, failures included, so a rerun knows what was already asked.
+        unfinished = [r for r in results if not (r["finished"] and r["answer"].strip())]
+        _save(record_path, _record(agent, model, run, prompt, per_question=True) | {
+            "finished": len(results) == len(questions) and not unfinished,
+            "finish_reason": unfinished[0]["finish_reason"] if unfinished else "stop",
+            "steps": sum(r["steps"] for r in results),
+            "answer": "\n\n".join(r["answer"] for r in results if r["answer"].strip()),
+            "questions": results,
+        })
 
 
 def _record(agent: Agent, model: str, run: str, prompt: str, per_question: bool) -> dict:
@@ -143,6 +146,7 @@ def _record(agent: Agent, model: str, run: str, prompt: str, per_question: bool)
             "max_steps": agent.max_steps,
             "prompt": prompt,
             "per_question": per_question,
+            "reply_seconds": getattr(agent.llm, "reply_seconds", None),
         },
     }
 
@@ -187,10 +191,13 @@ def grade(grader: LLMClient, exam_dir: Path, overwrite: bool) -> None:
     for answer_path in sorted((exam_dir / "answers").glob("*/*.json")):
         name = f"{answer_path.parent.name}/{answer_path.stem}"
         target = exam_dir / "grades" / grades_folder(grader.model) / answer_path.parent.name / answer_path.name
-        target.parent.mkdir(parents=True, exist_ok=True)
         if overwrite or not target.exists():
-            print(f"  {name}: grading...", flush=True)
             answer = json.loads(answer_path.read_text(encoding="utf-8"))["answer"]
+            if not answer.strip():  # a per-question record where every question failed
+                print(f"  {name}: no answer, skipping")
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            print(f"  {name}: grading...", flush=True)
             try:
                 target.write_bytes(ec.json_bytes(grade_answer(grader, config, rubric_text, name, answer)))
             except Exception as err:  # noqa: BLE001 -- e.g. an invalid reply or an API error; the others go on

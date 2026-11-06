@@ -19,10 +19,15 @@ RATE_LIMIT_RETRIES = 10
 
 
 class LLMClient:
-    """Chat-completion client bound to one model: ``model``, or ``settings.model`` if not given."""
+    """Chat-completion client bound to one model: ``model``, or ``settings.model`` if not given.
 
-    def __init__(self, settings: Settings, model: str | None = None) -> None:
+    ``reply_seconds`` limits how long one reply may stream. When it runs out the stream is closed and the reply so
+    far is returned with ``finish_reason == "time_limit"``. ``None`` means no limit.
+    """
+
+    def __init__(self, settings: Settings, model: str | None = None, reply_seconds: float | None = None) -> None:
         self.model = model or settings.model
+        self.reply_seconds = reply_seconds
         # Timeouts are not retried (rerunning take/grade redoes what failed); rate limits are, in `_stream`.
         self._client = OpenAI(api_key=settings.api_key, base_url=settings.base_url,
                               timeout=TIMEOUT_SECONDS, max_retries=0)
@@ -38,10 +43,18 @@ class LLMClient:
         if tools:
             request["tools"] = tools
         state = ChatCompletionStreamState()  # reassembles the streamed chunks into one completion
-        for chunk in self._stream(request):
+        stream = self._stream(request)
+        deadline = time.monotonic() + self.reply_seconds if self.reply_seconds else None
+        timed_out = False
+        for chunk in stream:
             state.handle_chunk(chunk)
+            if deadline and time.monotonic() > deadline:
+                stream.close()
+                timed_out = True
+                break
         # Not get_final_completion(): it raises on finish_reason "length", and we want the cut-off reply.
-        return state.current_completion_snapshot.choices[0]
+        choice = state.current_completion_snapshot.choices[0]
+        return choice.model_copy(update={"finish_reason": "time_limit"}) if timed_out else choice
 
     def _stream(self, request: dict[str, Any]):
         """Start the streamed request, waiting out up to ``RATE_LIMIT_RETRIES`` rate limits."""

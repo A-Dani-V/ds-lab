@@ -47,6 +47,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--db", choices=KNOWLEDGE_BASES, help="Give the model search over this knowledge base.")
         p.add_argument("--web", action="store_true", help="Give the model the web_search tool.")
         p.add_argument("--max-steps", type=int, default=8, help="Maximum model calls per question or exam.")
+        p.add_argument("--reply-seconds", type=float,
+                       help="Time limit per reply; when it runs out the model is asked for its final answer at once "
+                            "(default: none).")
     for p in (take, grade):
         p.add_argument("--exam", action="append", help="Exam folder in Data/exams (repeatable; default: all).")
         p.add_argument("--overwrite", action="store_true", help="Redo answers or grades that already exist.")
@@ -73,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
         for exam_dir in exams.load(args.exam):
             print(f"Exam {exam_dir.name} (run {run})")
             for model in args.model or exams.DEFAULT_MODELS:
-                agent = Agent(LLMClient(settings, model), tools, max_steps=args.max_steps)
+                agent = Agent(LLMClient(settings, model, args.reply_seconds), tools, max_steps=args.max_steps)
                 take(agent, model, exam_dir, run, args.overwrite, prompt=args.prompt)
     else:
         grader = LLMClient(settings, args.grader or exams.DEFAULT_GRADER)
@@ -85,7 +88,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def ask(settings: Settings, args: argparse.Namespace) -> int:
     """Answer ``args.question`` with the agent and print the answer."""
-    llm = LLMClient(settings, args.model)
+    llm = LLMClient(settings, args.model, args.reply_seconds)
     tools = build_registry(args.db, args.web)
     try:
         result = Agent(llm, tools, max_steps=args.max_steps, verbose=args.verbose).run(args.question)
