@@ -68,7 +68,8 @@ The default students and grader are listed at the top of `src/harness/exams.py`.
 ### Harness settings
 
 - `--prompt` picks the student instructions from `INSTRUCTIONS` in `prompts.py`. `default` is the baseline prompt and should not change. `follow-paper` tells the model to follow each part's own instructions (give exactly N items when N are asked for, keep it short when the paper says so) and to commit to one answer per point. Baseline answers were 1.6 to 6 times longer than the rubric's reference answers, while 19 of the 33 papers ask for short answers.
-- `--per-question` sends one request per top-level question listed in `Questions/questions.json`, with the whole paper as context, and joins the answers. The record is saved after each question and a rerun only redoes missing ones. This works around the platform's 5-minute stream limit (see below).
+- `--per-question` sends one request per top-level question listed in `Questions/questions.json`, with the whole paper as context, and joins the answers. The record is saved after each question, and a rerun only asks questions that were never asked: an empty or cut-off answer counts as the model's result and is not retried. This works around the platform's 5-minute stream limit (see below).
+- `--reply-seconds S` limits how long one reply may stream. When the time is up the stream is closed, and the model gets one more request with its reasoning so far and the instruction to give its final answer now, with thinking switched off (`TIME_UP_PROMPT` in `prompts.py`). Records store the limit (`harness.reply_seconds`) and whether an answer was forced (`forced_answer`). The forced reply has the same time limit; if it runs out too, what it wrote so far is the answer.
 
 ### Exam folders
 
@@ -107,9 +108,23 @@ Install with `uv sync --group analysis` and use the `.venv` kernel. Clear the ou
 - `notebooks/scores.ipynb` loads all grades into pandas (`grades` per rubric item, `totals` per exam and model; missing answers are NaN) and plots coverage, a leaderboard, an exam × model heatmap, official vs drafted rubrics and a per-item view.
 - `notebooks/hand_grading.ipynb` checks the grader against a human. The first run samples answers from the English exams and writes `Data/hand_grading/sheet.xlsx` (one row per rubric item, with the answer) and `key.csv` (which model wrote what; don't look while grading). Fill in `human_points`, then run it again to see agreement and bias per grading version.
 
+## Harness search (Meta-Harness)
+
+`harness.meta_harness` searches over harness code automatically, following [Meta-Harness](https://arxiv.org/abs/2603.28052): a coding agent (the *proposer*) reads an archive with every earlier candidate's code, answers, traces and grades, and writes new candidates; each is checked, answered by the student model and graded with the v2 rules.
+
+```bash
+uv run python -m harness.meta_harness.search --name NAME --proposer "COMMAND" --until 05:30 [--model M] [--test-model M ...]
+```
+
+- A candidate is one Python file with `answer_exam(exam, llm, kb) -> str` (see `runtime.py`): it gets the question paper and question list, the student model with a budget of model calls (`llm(...)`, `llm.many(...)`) and BM25 search over the knowledge bases (`kb.search(...)`). The seeds in `seeds/` are the hand-written starting points (baseline, follow-paper, per-question, per-question with Wikipedia passages).
+- Before running, `sandbox.py` checks the code: only a few standard imports, no file, network or process access, and no text copied from the search exams (8 words in a row), which would be overfitting.
+- Splits (`splits.py`): the 25 exams with drafted rubrics are split into 13 *search* exams, which the proposer sees, and 12 *validation* exams used to pick the winner; the 8 exams with official rubrics are the *test* set, run once at the end and never shown to the proposer.
+- The proposer is any shell command run in the archive folder each iteration (`ITERATION`, `NEW_CANDIDATES` in its environment); its instructions are `PROPOSER.md`, written into the archive as `README.md`. Restrict its file access so it cannot read the exams, the held-out results or anything outside the archive.
+- The archive is `Data/meta_harness/<NAME>/`: `leaderboard.md`, `candidates/<id>/` (code, notes, search answers, traces, grades), `heldout/` (validation and test runs) and `results.md` with the scores of every stage.
+
 ## Known limitations
 
-- The platform ends every stream after about 5 minutes without a `finish_reason`. Longer replies are cut off (`finished` is false). Kimi and GLM often spend that time thinking on a full paper and return nothing; `--per-question` helps.
+- Until 5 Nov 2026 the platform ended every stream after about 5 minutes without a `finish_reason`; since then replies can stream for an hour or more. Use `--reply-seconds` to set a limit yourself. Longer replies are cut off (`finished` is false). Kimi and GLM often spend that time thinking on a full paper and return nothing; `--per-question` helps.
 - The API key allows about 15 requests per minute across all models. Rate-limited requests are retried after the server's suggested wait; other failures are not retried.
 - Figures are only available as text descriptions.
 - BM25 matches words, not meaning, and German questions find little in the English corpora.

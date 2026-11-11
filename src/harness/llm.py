@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import fcntl
+import json
+import os
+import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 from openai import OpenAI, RateLimitError
@@ -18,6 +23,42 @@ TIMEOUT_SECONDS = 300
 RATE_LIMIT_RETRIES = 10
 
 
+class RateLimiter:
+    """Spaces requests so that all processes together send at most ``per_minute`` in any 60 seconds.
+
+    The send times are kept in a file shared by every process on this machine (locked while used), because the
+    platform's limit counts all requests of an API key, and parallel runs would otherwise use it up with retries.
+    """
+
+    def __init__(self, per_minute: int, path: Path = Path(tempfile.gettempdir()) / "swissai_requests.json") -> None:
+        self.per_minute, self.path = per_minute, path
+
+    def wait(self) -> None:
+        """Block until a request may be sent, and record it."""
+        while True:
+            with open(self.path, "a+") as f:
+                fcntl.flock(f, fcntl.LOCK_EX)
+                f.seek(0)
+                now = time.time()
+                try:
+                    sent = [t for t in json.loads(f.read() or "[]") if now - t < 60]
+                except json.JSONDecodeError:
+                    sent = []
+                if len(sent) < self.per_minute:
+                    f.seek(0)
+                    f.truncate()
+                    f.write(json.dumps(sent + [now]))
+                    return
+                pause = 60 - (now - min(sent)) + 0.1
+            time.sleep(pause)
+
+
+def _limiter() -> RateLimiter | None:
+    """The shared limiter if ``SWISSAI_REQUESTS_PER_MINUTE`` is set (e.g. 14 for the platform's 15)."""
+    per_minute = os.environ.get("SWISSAI_REQUESTS_PER_MINUTE")
+    return RateLimiter(int(per_minute)) if per_minute else None
+
+
 class LLMClient:
     """Chat-completion client bound to one model: ``model``, or ``settings.model`` if not given.
 
@@ -28,6 +69,7 @@ class LLMClient:
     def __init__(self, settings: Settings, model: str | None = None, reply_seconds: float | None = None) -> None:
         self.model = model or settings.model
         self.reply_seconds = reply_seconds
+        self._limiter = _limiter()
         # Timeouts are not retried (rerunning take/grade redoes what failed); rate limits are, in `_stream`.
         self._client = OpenAI(api_key=settings.api_key, base_url=settings.base_url,
                               timeout=TIMEOUT_SECONDS, max_retries=0)
@@ -59,6 +101,8 @@ class LLMClient:
     def _stream(self, request: dict[str, Any]):
         """Start the streamed request, waiting out up to ``RATE_LIMIT_RETRIES`` rate limits."""
         for attempt in range(RATE_LIMIT_RETRIES + 1):
+            if self._limiter:
+                self._limiter.wait()
             try:
                 return self._client.chat.completions.create(**request, stream=True)
             except RateLimitError as err:
