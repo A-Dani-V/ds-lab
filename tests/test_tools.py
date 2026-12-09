@@ -6,7 +6,12 @@ import pytest
 
 from harness.tools import build_registry
 from harness.tools.base import Tool, ToolRegistry
-from harness.tools.retrieval import Document, MarkdownBM25Backend, RetrievalBackend, make_retrieval_tool
+from harness.tools.retrieval import (
+    Document,
+    MarkdownBM25Backend,
+    RetrievalBackend,
+    make_retrieval_tool,
+)
 
 ADD = Tool(
     name="add",

@@ -16,6 +16,41 @@ you are unsure about. Cite retrieved passages by their number, e.g. [1].
 label on its own line, e.g. "2(a)", and end it with that part's result.
 """
 
+#: The system prompt without tools: the plain setup of the evaluation report (no line about tools or citations).
+PLAIN_SYSTEM_PROMPT = """\
+You are an expert in Earth and Planetary Sciences helping to answer university \
+exam questions (ETH Zurich level).
+
+Guidelines:
+- Reason step by step. Show key equations, units and assumptions for calculations.
+- Answer each part of a question separately. Start each answer with its part \
+label on its own line, e.g. "2(a)", and end it with that part's result.
+"""
+
+#: Follow-up after a reply was cut off (server time limit, token limit, or a repetition loop): finish the rest.
+CONTINUE_PROMPT = """\
+Your answer above was cut off. Continue directly from the first part you have not \
+answered yet and answer every remaining part, from there to the last. Be concise: \
+give the key steps and the result for each part, with its label on its own line. \
+Do not repeat parts you already answered. When you have answered the last part, \
+write END OF ANSWER on its own line. If every part is already answered, reply only \
+END OF ANSWER."""
+
+#: Written by the model when its answer is complete; follow-ups go on until it appears.
+END_MARKER = "END OF ANSWER"
+
+#: Last step of the agent loop: the tools are taken away and the model must answer from what it has.
+FINAL_STEP_PROMPT = """\
+You have no searches left: do not call any tool. Using what you have found and your own knowledge, write your \
+final answer now, following the instructions above, for every part."""
+
+#: Follow-up after a reply that ended with no answer at all (only reasoning, then cut off).
+ANSWER_NOW_PROMPT = """\
+Time is almost up. Write your final answers now, for every part from the first to \
+the last, without further deliberation. Be concise: give the key steps and the \
+result for each part, with its label on its own line. When you have answered the \
+last part, write END OF ANSWER on its own line."""
+
 #: Answer format, shared by all instructions. The part labels let the grader find each answer.
 _ANSWER_RULES = """\
 Start each answer with its part label exactly as printed, on its own \

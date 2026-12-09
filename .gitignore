@@ -5,7 +5,8 @@ __pycache__/
 
 .DS_store
 # The only two local-only folders: data, and the work area (one-off scripts, notes, code tours)
-Data/
+Data
+Data_original
 .work/
 
 # C extensions
@@ -224,3 +225,8 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+
+# Local secrets and data exports: never uploaded
+api_key.txt
+*.zip
+model_scores_drafted.png
