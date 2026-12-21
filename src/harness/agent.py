@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from harness.prompts import EXAM_SYSTEM_PROMPT, TIME_UP_PROMPT
+from harness.prompts import EXAM_SYSTEM_PROMPT, FINAL_STEP_PROMPT
 from harness.tools.base import ToolRegistry
-
-#: Request options for the forced final answer after a time limit: thinking off (Kimi and GLM chat templates).
-NO_THINKING: dict[str, Any] = {"extra_body": {"chat_template_kwargs": {"thinking": False}}}
 
 
 class ChatModel(Protocol):
@@ -30,8 +28,6 @@ class AgentResult:
         finish_reason: Why the model's last reply ended (``"stop"`` when it finished, ``"length"`` when cut off;
             ``None`` if the stream ended without saying).
         finished: ``True`` only if the model ended its answer itself (``finish_reason == "stop"``) within ``max_steps``.
-        forced_answer: ``True`` if the reply ran out of time (``finish_reason == "time_limit"``) and the answer comes
-            from the follow-up request that asked for the final answer (see :data:`harness.prompts.TIME_UP_PROMPT`).
     """
 
     answer: str
@@ -39,7 +35,8 @@ class AgentResult:
     steps: int = 0
     finish_reason: str | None = None
     finished: bool = False
-    forced_answer: bool = False
+    reasoning: str = ""
+    usage: dict[str, int] = field(default_factory=dict)
 
 
 class Agent:
@@ -68,8 +65,12 @@ class Agent:
         self.max_steps = max_steps
         self.verbose = verbose
 
-    def run(self, question: str) -> AgentResult:
-        """Answer one question, calling tools as the model requests."""
+    def run(self, question: str | list[dict[str, Any]]) -> AgentResult:
+        """Answer one question (text, or a list of content parts such as page images), calling tools as asked.
+
+        ``reasoning`` and ``usage`` add up the hidden reasoning and token counts of every call, where the client
+        reports them (``last_reasoning`` / ``last_usage``).
+        """
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self.system_prompt},
             {"role": "user", "content": question},
@@ -78,35 +79,49 @@ class Agent:
         schemas = self.tools.schemas() or None
 
         for step in range(1, self.max_steps + 1):
-            force_answer = {"tool_choice": "none"} if schemas and step == self.max_steps else {}
-            choice = self.llm.complete(messages, tools=schemas, **force_answer)
+            last = schemas is not None and step == self.max_steps
+            if last and step > 1:  # the tools go away: some servers ignore tool_choice "none" (gpt-oss on RCP)
+                messages.append({"role": "user", "content": FINAL_STEP_PROMPT})
+            choice = self.llm.complete(messages, tools=None if last else schemas)
             reply = choice.message
             result.steps += 1
+            result.reasoning += getattr(self.llm, "last_reasoning", "") or ""
+            for key, value in (getattr(self.llm, "last_usage", None) or {}).items():
+                if isinstance(value, int):
+                    result.usage[key] = result.usage.get(key, 0) + value
             # Only these fields go back to the API; vLLM extras such as reasoning_content are dropped.
-            messages.append(reply.model_dump(include={"role", "content", "tool_calls"}, exclude_none=True))
-            if not reply.tool_calls:
-                if choice.finish_reason == "time_limit":
-                    choice = self._force_answer(messages, reply)
-                    result.steps += 1
-                    result.forced_answer = True
-                result.answer = choice.message.content or ""
+            sent = reply.model_dump(include={"role", "content", "tool_calls"}, exclude_none=True)
+            broken = set()
+            for call in sent.get("tool_calls", []):
+                if not valid_json(call["function"].get("arguments")):
+                    # Malformed arguments (e.g. a cut-off string) make the server refuse the whole next request.
+                    broken.add(call["id"])
+                    call["function"]["arguments"] = "{}"
+            messages.append(sent)
+            if not reply.tool_calls or last:  # on the last step a stray tool call is ignored
+                result.answer = reply.content or ""
                 result.finish_reason = choice.finish_reason
-                result.finished = choice.finish_reason == "stop"
+                result.finished = choice.finish_reason == "stop" and bool(reply.content or not reply.tool_calls)
                 return result
 
             for call in reply.tool_calls:
-                output = self.tools.call(call.function.name, call.function.arguments)
+                if call.id in broken:
+                    output = "error: the arguments of this call were not valid JSON; call the tool again with valid JSON"
+                else:
+                    output = self.tools.call(call.function.name, call.function.arguments)
                 if self.verbose:
                     print(f"[tool] {call.function.name}({call.function.arguments})\n  -> {output}")
                 messages.append({"role": "tool", "tool_call_id": call.id, "content": output})
 
         return result
 
-    def _force_answer(self, messages: list[dict[str, Any]], reply: Any) -> Any:
-        """Ask once more for the final answer, with thinking off, after ``reply`` ran out of time."""
-        reasoning = (reply.model_extra or {}).get("reasoning") or ""
-        so_far = "\n\n".join(part for part in (reasoning, reply.content or "") if part.strip()) or "(nothing yet)"
-        messages.append({"role": "user", "content": TIME_UP_PROMPT.format(so_far=so_far)})
-        choice = self.llm.complete(messages, **NO_THINKING)
-        messages.append(choice.message.model_dump(include={"role", "content"}, exclude_none=True))
-        return choice
+
+def valid_json(text: str | None) -> bool:
+    """Whether ``text`` (a tool call's arguments) parses as JSON; empty counts as valid (no arguments)."""
+    if not text:
+        return True
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True

@@ -5,6 +5,7 @@ from __future__ import annotations
 from fakes import FakeLLM, reply
 
 from harness.agent import Agent
+from harness.prompts import FINAL_STEP_PROMPT
 from harness.tools.base import Tool, ToolRegistry
 
 ECHO = ToolRegistry([Tool(
@@ -39,8 +40,9 @@ def test_max_steps_stops_endless_tool_calling_and_forces_an_answer_on_the_last_s
     llm = FakeLLM([reply(tool_calls=(("c", "echo", '{"text": "x"}'),))] * 3)
     result = Agent(llm, ECHO, max_steps=3).run("q")
 
-    assert not result.finished and result.answer == "" and result.steps == 3
-    assert [r.get("tool_choice") for r in llm.requests] == [None, None, "none"]
+    assert result.steps == 3 and result.answer == "" and not result.finished
+    assert [r["tools"] is None for r in llm.requests] == [False, False, True]  # no tools on the last step
+    assert llm.requests[-1]["messages"][-1]["content"] == FINAL_STEP_PROMPT
 
 
 def test_answer_cut_off_at_the_length_limit_is_not_finished():
@@ -76,40 +78,20 @@ def test_llm_client_waits_out_a_rate_limit(monkeypatch):
     assert choice.message.content == "hi" and len(calls) == 2 and waits == [7.0]
 
 
-def test_a_reply_that_runs_out_of_time_is_followed_by_a_forced_answer():
-    from harness.agent import NO_THINKING
-
-    class TimedOutOnce(FakeLLM):
-        def complete(self, messages, tools=None, **kwargs):
-            choice = super().complete(messages, tools, **kwargs)
-            return choice.model_copy(update={"finish_reason": "time_limit"}) if len(self.requests) == 1 else choice
-
-    first = reply("1(a) draft")
-    first.reasoning = "the speed is distance over time"  # what vLLM streams as the reasoning field
-    llm = TimedOutOnce([first, reply("1(a)\nm/s")])
-    result = Agent(llm, max_steps=3).run("Which unit measures speed?")
-
-    assert result.answer == "1(a)\nm/s" and result.forced_answer and result.finished and result.steps == 2
-    time_up = llm.requests[1]["messages"][-1]["content"]
-    assert "Your time is up" in time_up and "distance over time" in time_up and "1(a) draft" in time_up
-    assert llm.requests[1]["extra_body"] == NO_THINKING["extra_body"]
+def test_inline_reasoning_is_split_off_the_answer():
+    from harness.llm import split_inline_reasoning
+    assert split_inline_reasoning("<|inner_prefix|>Let me think.<|inner_suffix|>1(a)\nm/s") == ("1(a)\nm/s", "Let me think.")
+    assert split_inline_reasoning("Plan first.<|inner_suffix|>1(a) m/s") == ("1(a) m/s", "Plan first.")
+    assert split_inline_reasoning("<|inner_prefix|>Still thinking when cut off") == ("", "Still thinking when cut off")
+    assert split_inline_reasoning("<think>hmm</think> 1(a)") == ("1(a)", "hmm")
+    assert split_inline_reasoning("1(a) m/s") == ("1(a) m/s", "")
 
 
-def test_llm_client_stops_a_reply_at_its_time_limit(monkeypatch):
-    from openai.types.chat import ChatCompletionChunk
+def test_a_tool_call_with_malformed_arguments_is_not_sent_back_as_is():
+    llm = FakeLLM([reply(tool_calls=(("c1", "echo", '{"text": "cut off'),)), reply("done")])
+    result = Agent(llm, ECHO).run("q")
 
-    from harness import llm
-    from harness.config import Settings
-
-    def chunks():
-        for word in ("think ", "more ", "forever "):
-            yield ChatCompletionChunk(id="1", created=0, model="m", object="chat.completion.chunk", choices=[
-                {"index": 0, "delta": {"role": "assistant", "content": word}, "finish_reason": None}])
-
-    clock = iter(range(0, 1000, 100))  # every call to the clock moves 100 s on
-    client = llm.LLMClient(Settings(api_key="sk-test", base_url="http://test", model="m"), reply_seconds=150)
-    monkeypatch.setattr(client._client.chat.completions, "create", lambda **request: chunks())
-    monkeypatch.setattr(llm.time, "monotonic", lambda: next(clock))
-    choice = client.complete([{"role": "user", "content": "hello"}])
-
-    assert choice.finish_reason == "time_limit" and choice.message.content == "think more "
+    assert result.answer == "done"
+    second = llm.requests[1]["messages"]
+    assert second[-2]["tool_calls"][0]["function"]["arguments"] == "{}"  # the server would refuse the broken JSON
+    assert second[-1]["content"].startswith("error: the arguments")

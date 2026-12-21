@@ -46,7 +46,17 @@ A knowledge base is a folder of Markdown files in `Data/knowledge_base/<name>/`.
 | `intechopen` | Open-access IntechOpen chapters: Geology & Geophysics, Sedimentology, Soil Science, Geography | 1,519 chapters |
 | `course_material` | ETH lecture scripts and summaries from `Data/Jason_data` | 627 documents |
 
-`course_material` leaves out everything that looks like an exam or a solution (151 files).
+`course_material` leaves out everything that looks like an exam or a solution (151 files). Every search also leaves out the 41 files in `Data/meta_harness/kb_blocklist.json` that overlap with exams (29 in `intechopen`, 12 in `course_material`); their index is kept in `.bm25_scopes/clean/`.
+
+The fourth knowledge base is `study`, built with `uv run harness build-kb` from `Data/study_collection/` (moved from `../scrapbot/data`, the ERFA study collection; overview in its `INDEX.md`, also as `study_collection.zip`):
+
+| `--db` | Contents | Size |
+|---|---|---|
+| `study` | Per course (`study/<course>/`): ETH lecture scripts (Research Collection, Wayback, course pages), ERFA student summaries, the course catalogue entry, Wikipedia background articles. Shared (`study/_related/`): MIT OpenCourseWare and open textbooks and lecture notes from other universities | 5,068 documents, 75 MB of text |
+
+Exams and solutions were left out when the collection was moved: every course's `exams/` folder, `EXAM_TOPICS.md` (quotes exam questions), D-MATH and Systemanalyse old exams, mock exams, and ERFA uploads that are tests or solution sets (693 files, listed in `Data/study_collection/EXCLUDED_FILES.txt`). Sampled exam sentences from all 33 papers do not occur verbatim in `study`. Other universities' exams (MIT problem sets and exams) are kept. `build-kb` converts PDFs page by page (`## p. N`, so a passage cites its page), `.txt` and `.md`; scans without a text layer and other formats are skipped (`MANIFEST.json`: 218 PDFs without text, 3 errors).
+
+LaTeX commands and sub/superscript markers are ignored when indexing and searching: in mostly-prose material they are rare, so a formula in a question would otherwise decide the ranking.
 
 ## Evaluating models on exams
 
@@ -61,15 +71,37 @@ uv run harness take --prompt follow-paper   # run "follow-paper"
 uv run harness take --per-question          # run "per-question"
 uv run harness take --run my-test           # pick the run name yourself
 uv run harness grade --grader RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash --overwrite
+uv run harness take --official              # only the 7 exams with official rubrics (also for grade)
+uv run harness take --input pdf             # run "pdf": page images + text layer (text-only models get exam.txt)
+uv run harness grade --run pdf --model RCP-AIaaS/moonshotai/Kimi-K3.1-Pro   # one run, one model
 ```
 
-The default students and grader are listed at the top of `src/harness/exams.py`. Every `take` writes to a run folder named after its settings (`baseline`, `wikipedia`, `follow-paper`, `wikipedia+per-question`, ...), so different setups can be compared. `grade` grades all runs. Both skip results that already exist, so an interrupted run can simply be restarted; `--overwrite` redoes them.
+The default students and grader are listed at the top of `src/harness/exams.py`. Every `take` writes to a run folder named after its settings (`baseline`, `wikipedia`, `follow-paper`, `wikipedia+per-question`, ...), so different setups can be compared. `grade` grades all runs. Both skip results that already exist, so an interrupted run can simply be restarted; `--overwrite` redoes them. `grade` also redoes a grade whose answer changed after it was written.
+
+Students end their answer with `END OF ANSWER`. A reply that is empty, cut off (token limit, no finish reason, or a server time limit) or lacks the marker gets follow-up requests that continue from the first unanswered part: at most 6 rounds of 6,000 tokens each (`MAX_FOLLOW_UPS`, `FOLLOW_UP_MAX_TOKENS` in `exams.py`). With tools, the last of the agent's `--max-steps` calls (default 8) is sent without tools and with a note that no searches are left, since some servers ignore `tool_choice="none"`.
+
+### Harness types
+
+What a student model gets besides the paper ([harnesses.py](src/harness/harnesses.py)). The options combine, and the run name lists them (`study+course+prefetch+briefing`, ...).
+
+| Type | Options | Run | What the model gets |
+|---|---|---|---|
+| Closed book | (none) | `baseline` | The paper and the instructions |
+| Agentic RAG | `--db study` | `study` | A `search_knowledge_base` tool over the whole knowledge base; the model decides what to search. Needs tool calling |
+| Course-scoped RAG | `--db study --scope course` | `study+course` | The same tool, searching only the exam's course (`study/<course>/`, from the folder name `erfa_<course>_<id>`) and the related material its `RELATED.md` links to. Each scope has its own index in `.bm25_scopes/<course>/` |
+| Pre-retrieval | `--db study --retrieval prefetch` | `study+prefetch` | No tools: the harness searches once per sub-question-sized piece of each page (at most 700 characters) and puts the best passages in front of the instructions (3 per query, taken round-robin, at most 30,000 characters). One request per exam, and works for models without tool calling |
+| Course briefing | `--briefing` | `briefing` | The course's catalogue entry (`course/COURSE.md`: content, literature, exam mode, allowed aids) in front of the instructions |
+
+```bash
+uv run harness take --db study --scope course --retrieval prefetch --briefing   # all of it
+```
+
+The settings are saved in each answer record under `harness`. With `--per-question`, pre-retrieval searches only that question's part of the paper.
 
 ### Harness settings
 
 - `--prompt` picks the student instructions from `INSTRUCTIONS` in `prompts.py`. `default` is the baseline prompt and should not change. `follow-paper` tells the model to follow each part's own instructions (give exactly N items when N are asked for, keep it short when the paper says so) and to commit to one answer per point. Baseline answers were 1.6 to 6 times longer than the rubric's reference answers, while 19 of the 33 papers ask for short answers.
-- `--per-question` sends one request per top-level question listed in `Questions/questions.json`, with the whole paper as context, and joins the answers. The record is saved after each question, and a rerun only asks questions that were never asked: an empty or cut-off answer counts as the model's result and is not retried. This works around the platform's 5-minute stream limit (see below).
-- `--reply-seconds S` limits how long one reply may stream. When the time is up the stream is closed, and the model gets one more request with its reasoning so far and the instruction to give its final answer now, with thinking switched off (`TIME_UP_PROMPT` in `prompts.py`). Records store the limit (`harness.reply_seconds`) and whether an answer was forced (`forced_answer`). The forced reply has the same time limit; if it runs out too, what it wrote so far is the answer.
+- `--per-question` sends one request per top-level question listed in `Questions/questions.json`, with the whole paper as context, and joins the answers. The record is saved after each question and a rerun only redoes missing ones. This works around the platform's 5-minute stream limit (see below).
 
 ### Exam folders
 
@@ -108,23 +140,19 @@ Install with `uv sync --group analysis` and use the `.venv` kernel. Clear the ou
 - `notebooks/scores.ipynb` loads all grades into pandas (`grades` per rubric item, `totals` per exam and model; missing answers are NaN) and plots coverage, a leaderboard, an exam × model heatmap, official vs drafted rubrics and a per-item view.
 - `notebooks/hand_grading.ipynb` checks the grader against a human. The first run samples answers from the English exams and writes `Data/hand_grading/sheet.xlsx` (one row per rubric item, with the answer) and `key.csv` (which model wrote what; don't look while grading). Fill in `human_points`, then run it again to see agreement and bias per grading version.
 
-## Harness search (Meta-Harness)
+## Harness programs and meta-harness search
 
-`harness.meta_harness` searches over harness code automatically, following [Meta-Harness](https://arxiv.org/abs/2603.28052): a coding agent (the *proposer*) reads an archive with every earlier candidate's code, answers, traces and grades, and writes new candidates; each is checked, answered by the student model and graded with the v2 rules.
+`src/harness/programs/` runs harnesses written as Python programs, `answer_exam(exam, llm, kb) -> str`, under fixed limits (24 model calls, 60 searches, 40 minutes per exam; server errors and cut streams are retried). `exam.paper` is the text version of the paper; `kb.search(query, db="course")` searches the exam's course in the `study` collection (also `study`, `wikipedia`, `intechopen`, `course_material`, `all`); `kb.calculate` does arithmetic. The API is documented in the docstring of `runtime.py`.
 
-```bash
-uv run python -m harness.meta_harness.search --name NAME --proposer "COMMAND" --until 05:30 [--model M] [--test-model M ...]
-```
-
-- A candidate is one Python file with `answer_exam(exam, llm, kb) -> str` (see `runtime.py`): it gets the question paper and question list, the student model with a budget of model calls (`llm(...)`, `llm.many(...)`) and BM25 search over the knowledge bases (`kb.search(...)`). The seeds in `seeds/` are the hand-written starting points (baseline, follow-paper, per-question, per-question with Wikipedia passages).
-- Before running, `sandbox.py` checks the code: only a few standard imports, no file, network or process access, and no text copied from the search exams (8 words in a row), which would be overfitting.
-- Splits (`splits.py`): the 25 exams with drafted rubrics are split into 13 *search* exams, which the proposer sees, and 12 *validation* exams used to pick the winner; the 8 exams with official rubrics are the *test* set, run once at the end and never shown to the proposer.
-- The proposer is any shell command run in the archive folder each iteration (`ITERATION`, `NEW_CANDIDATES` in its environment); its instructions are `PROPOSER.md`, written into the archive as `README.md`. Restrict its file access so it cannot read the exams, the held-out results or anything outside the archive.
-- The archive is `Data/meta_harness/<NAME>/`: `leaderboard.md`, `candidates/<id>/` (code, notes, search answers, traces, grades), `heldout/` (validation and test runs) and `results.md` with the scores of every stage.
+- Seeds: `baseline.py` (the paper in one request), `rag.py` (course passages for every page in front of the paper), `tools.py` (search and calculator tools, up to 10 calls).
+- `meta.py`: the student model writes its own harness. The seeds are scored on the search exams (Mathematik III `pifr77kc` and `m0kj6fp1`, Ore Deposits); then for each of 3 iterations the model reads an archive of every candidate (code, notes, scores, lost rubric items with the grader's explanation, answer excerpts) and proposes 2 new ones, which are checked (allowed imports, no exam text copied), run and graded 3 times (median). The best on the search exams wins. Everything is kept in `Data/meta_harness/<model>_<date>/`, and a stopped search resumes from there.
+- `harness compare [--model M]` runs the seeds and the meta search for one model and scores them on the test exams (Metamorphose II, Physik III, Mineral Resources I); the report goes to `Data/runs/harness_comparison_<model>_<date>.md`.
 
 ## Known limitations
 
-- Until 5 Nov 2026 the platform ended every stream after about 5 minutes without a `finish_reason`; since then replies can stream for an hour or more. Use `--reply-seconds` to set a limit yourself. Longer replies are cut off (`finished` is false). Kimi and GLM often spend that time thinking on a full paper and return nothing; `--per-question` helps.
+- The platform ends streams without a `finish_reason`: after about 5 minutes on CSCS models, about 15 minutes on RCP models. Longer replies are cut off; the follow-up rounds above continue them. Kimi and GLM can spend that time thinking on a full paper and return nothing; `--per-question` helps.
+- Some models write their reasoning into the answer (GLM 5.3) or loop (Gemma 4 on long prompts, e.g. whole papers as images or with retrieved passages). Those answers are graded as they are.
+- The grader (gpt-oss-120b) is literal: a correct result in another form or by another valid method can lose points. Repeated grades of one answer vary by about ±3 percentage points.
 - The API key allows about 15 requests per minute across all models. Rate-limited requests are retried after the server's suggested wait; other failures are not retried.
 - Figures are only available as text descriptions.
 - BM25 matches words, not meaning, and German questions find little in the English corpora.
@@ -147,7 +175,10 @@ cli.py ──► Agent (agent.py) ──► LLMClient (llm.py) ──► Swiss A
 - `agent.py`: the loop. Call the model, run the tools it asks for, feed the results back, repeat until it answers or `max_steps` is reached.
 - `llm.py`: streamed chat completions; returns the reply and its `finish_reason`.
 - `tools/`: `Tool` and `ToolRegistry` (tool errors go back to the model as text), BM25 retrieval, the web-search placeholder.
+- `harnesses.py`: the harness types (`Harness`): which search backend, tools and prompt context an exam gets.
+- `knowledge_base.py`: `build-kb`, study material (PDF, txt, md) to a Markdown knowledge base.
 - `exams.py`: `take` and `grade`.
+- `programs/`: harness programs, their runner (`runtime.py`), grading (`evaluate.py`) and the meta-harness search (`meta.py`).
 - `exam_format.py`: turns exams into text (question paper, question list, grading request).
 - `prompts.py`: system prompt, student instructions, marking rules.
 - `config.py`: paths and settings from `.env`.
