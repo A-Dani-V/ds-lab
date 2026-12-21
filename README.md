@@ -1,14 +1,6 @@
 # ds-lab
 
-
-# Goal and strategy
-Our goal is to build a harness around modern frontier AI systems in order to have them get better at awnsering exam questions.
-
-In our case the domain is Earth and Planetary sciences.
-[exams can be found here](https://exams.erfa.ethz.ch/)
-
-For compute we are allowed to use: 
-[ai website we should have access to](https://serving.swissai.svc.cscs.ch/)
+A harness around frontier AI models that helps them answer university exam questions in Earth and Planetary Sciences better. The exams come from the [ERFA exam archive](https://exams.erfa.ethz.ch/) of ETH Zürich, and the models run on the [Swiss AI serving platform](https://serving.swissai.svc.cscs.ch/).
 
 # Harness
 
@@ -42,19 +34,19 @@ A knowledge base is a folder of Markdown files in `Data/knowledge_base/<name>/`.
 
 | `--db` | Contents | Size |
 |---|---|---|
-| `wikipedia` | Wikipedia articles for the ERFA courses (from DSLab-P14) | 785 articles |
+| `wikipedia` | Wikipedia articles for the ERFA courses | 785 articles |
 | `intechopen` | Open-access IntechOpen chapters: Geology & Geophysics, Sedimentology, Soil Science, Geography | 1,519 chapters |
-| `course_material` | ETH lecture scripts and summaries from `Data/Jason_data` | 627 documents |
+| `course_material` | ETH lecture scripts and summaries | 627 documents |
 
 `course_material` leaves out everything that looks like an exam or a solution (151 files). Every search also leaves out the 41 files in `Data/meta_harness/kb_blocklist.json` that overlap with exams (29 in `intechopen`, 12 in `course_material`); their index is kept in `.bm25_scopes/clean/`.
 
-The fourth knowledge base is `study`, built with `uv run harness build-kb` from `Data/study_collection/` (moved from `../scrapbot/data`, the ERFA study collection; overview in its `INDEX.md`, also as `study_collection.zip`):
+The fourth knowledge base is `study`, built with `uv run harness build-kb` from `Data/study_collection/` (the ERFA study collection; overview in its `INDEX.md`):
 
 | `--db` | Contents | Size |
 |---|---|---|
 | `study` | Per course (`study/<course>/`): ETH lecture scripts (Research Collection, Wayback, course pages), ERFA student summaries, the course catalogue entry, Wikipedia background articles. Shared (`study/_related/`): MIT OpenCourseWare and open textbooks and lecture notes from other universities | 5,068 documents, 75 MB of text |
 
-Exams and solutions were left out when the collection was moved: every course's `exams/` folder, `EXAM_TOPICS.md` (quotes exam questions), D-MATH and Systemanalyse old exams, mock exams, and ERFA uploads that are tests or solution sets (693 files, listed in `Data/study_collection/EXCLUDED_FILES.txt`). Sampled exam sentences from all 33 papers do not occur verbatim in `study`. Other universities' exams (MIT problem sets and exams) are kept. `build-kb` converts PDFs page by page (`## p. N`, so a passage cites its page), `.txt` and `.md`; scans without a text layer and other formats are skipped (`MANIFEST.json`: 218 PDFs without text, 3 errors).
+Exams and solutions were left out of the collection: every course's `exams/` folder, `EXAM_TOPICS.md` (quotes exam questions), D-MATH and Systemanalyse old exams, mock exams, and ERFA uploads that are tests or solution sets (693 files, listed in `Data/study_collection/EXCLUDED_FILES.txt`). Sampled exam sentences from all 33 papers do not occur verbatim in `study`. Other universities' exams (MIT problem sets and exams) are kept. `build-kb` converts PDFs page by page (`## p. N`, so a passage cites its page), `.txt` and `.md`; scans without a text layer and other formats are skipped (`MANIFEST.json`: 218 PDFs without text, 3 errors).
 
 LaTeX commands and sub/superscript markers are ignored when indexing and searching: in mostly-prose material they are rare, so a formula in a question would otherwise decide the ranking.
 
@@ -70,7 +62,7 @@ uv run harness take --db wikipedia          # run "wikipedia"
 uv run harness take --prompt follow-paper   # run "follow-paper"
 uv run harness take --per-question          # run "per-question"
 uv run harness take --run my-test           # pick the run name yourself
-uv run harness grade --grader RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash --overwrite
+uv run harness grade --grader RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017 --overwrite
 uv run harness take --official              # only the 7 exams with official rubrics (also for grade)
 uv run harness take --input pdf             # run "pdf": page images + text layer (text-only models get exam.txt)
 uv run harness grade --run pdf --model RCP-AIaaS/moonshotai/Kimi-K3.1-Pro   # one run, one model
@@ -116,7 +108,7 @@ Data/exams/<exam>/
     grades/<grader>_<version>/<run>/<model>.json  written by grade
 ```
 
-`Data/` is not in the repository. It holds 34 exams: 33 ERFA exams prepared by Jason Zhan (DSLab-P14) as `erfa_<course>_<id>`, and `erfa_kartenpraktikumi_k9mytfrn` from his ERFA-Exam-Bench, whose question paper was generated from the benchmark tasks.
+`Data/` is not in the repository. It holds 34 exams: 33 ERFA exams prepared by Xiaohua (Jason) Zhan as `erfa_<course>_<id>`, and `erfa_kartenpraktikumi_k9mytfrn` from his exam benchmark, whose question paper was generated from the benchmark tasks.
 
 32 of the ERFA exams have a rubric (`erfa_appliedmineralogy_o9bg3sr9` is a scan with handwriting). Rubrics only cover parts that can be graded from text; drawing tasks and parts that need an unseen figure are listed under "Not scored".
 
@@ -154,12 +146,12 @@ Install with `uv sync --group analysis` and use the `.venv` kernel. Clear the ou
 - Some models write their reasoning into the answer (GLM 5.3) or loop (Gemma 4 on long prompts, e.g. whole papers as images or with retrieved passages). Those answers are graded as they are.
 - The grader (gpt-oss-120b) is literal: a correct result in another form or by another valid method can lose points. Repeated grades of one answer vary by about ±3 percentage points.
 - The API key allows about 15 requests per minute across all models. Rate-limited requests are retried after the server's suggested wait; other failures are not retried.
-- Figures are only available as text descriptions.
+- Without `--input pdf`, figures are only available as text descriptions.
 - BM25 matches words, not meaning, and German questions find little in the English corpora.
 - There are very few exams available with original rubrics.
-- Many exams are german-only, which we don't speak.
-- We don't know enough about the subject area to manually verify things.
-- Awnsers were originally too long.
+- Many exams are only in German, which none of us speak.
+- We don't know enough about the subject area to verify answers by hand.
+- Answers were originally too long (see `--prompt follow-paper`).
 
 ## Code layout
 
@@ -184,3 +176,7 @@ cli.py ──► Agent (agent.py) ──► LLMClient (llm.py) ──► Swiss A
 - `config.py`: paths and settings from `.env`.
 
 To add a knowledge base, drop Markdown files (one `#` title, `##` sections) into `Data/knowledge_base/<name>/`. For a different search method, subclass `RetrievalBackend`. To add a tool, wrap a function returning `str` in a `Tool` and register it in `tools/__init__.py`.
+
+## License
+
+The code in this repository is released under the MIT License (see [LICENSE](LICENSE)). The `command_line_scoring` submodule is a separate project under its own licence (GNU AGPL-3.0). The exams and knowledge-base material in `Data/` are not part of this repository and are not covered by this licence.
